@@ -15,6 +15,11 @@ android/release.keystore
 android/keystore.properties
 *.idsig
 
+# Секреты Cloudflare (локальные, не коммитить)
+.cloudflare.env
+sync-worker/.cloudflare.env
+sync-worker/.dev.vars
+
 # Редакторы и система
 .idea/
 .vscode/

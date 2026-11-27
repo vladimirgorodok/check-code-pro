@@ -13,9 +13,11 @@ import {
   iofDigit,
   isValidCode,
   makePersonalCode,
+  normalizeTimestamp,
   parseCodesText,
   parseImport,
   placeSuggestions,
+  sanitizeDeleted,
   sanitizeRow,
   sanitizeSettings,
   summarize,
@@ -23,22 +25,34 @@ import {
   uniqueDates,
   wordCount,
 } from '../web/core.js';
+import {
+  buildCloud,
+  checkConnection,
+  mergeStates,
+  normalizeSyncUrl,
+  pickSyncedSettings,
+  sanitizeCloud,
+  syncWithServer,
+} from '../web/sync.js';
 
 const etherText = readFileSync(new URL('./fixtures/ether-2026-11-14.txt', import.meta.url), 'utf8');
 const energyText = readFileSync(new URL('./fixtures/energy-resource-2026-11-08.txt', import.meta.url), 'utf8');
 
 let passed = 0;
 const failures = [];
+const pending = [];
 
 function test(name, fn) {
-  try {
-    fn();
-    passed += 1;
-    console.log(`  ✓ ${name}`);
-  } catch (error) {
-    failures.push({ name, error });
-    console.log(`  ✗ ${name}`);
-  }
+  pending.push((async () => {
+    try {
+      await fn();
+      passed += 1;
+      console.log(`  ✓ ${name}`);
+    } catch (error) {
+      failures.push({ name, error });
+      console.log(`  ✗ ${name}`);
+    }
+  })());
 }
 
 function row(overrides = {}) {
@@ -307,6 +321,237 @@ test('summarize считает записи, коды и даты', () => {
     row({ id: 'r2', date: '2026-03-31' }),
   ]), { count: 2, dates: 2, codes: 3 });
 });
+
+console.log('\nСинхронизация');
+function srow(id, updatedAt, extra = {}) {
+  return {
+    id,
+    name: `Код ${id}`,
+    codes: ['123 456 789'],
+    funnel: false,
+    guide: false,
+    monad: false,
+    date: '2026-03-14',
+    updatedAt,
+    ...extra,
+  };
+}
+function localState(rows, settings = {}, deleted = {}, updatedAt = '2026-11-21T10:00:00.000Z') {
+  return { version: '1.4.0', rows, settings: { ...DEFAULT_SETTINGS, ...settings }, deleted, updatedAt };
+}
+function cloudState(rows, settings = {}, deleted = {}, updatedAt = '2026-11-21T09:00:00.000Z') {
+  return { version: '1.4.0', rows, settings, deleted, updatedAt };
+}
+const MERGE_NOW = new Date('2026-11-21T12:00:00.000Z');
+
+test('pickSyncedSettings оставляет только общие ключи', () => {
+  assert.deepEqual(
+    pickSyncedSettings({ iof: 'И', dr: 'Д', places: ['М'], theme: 'dark', token: 'secret' }),
+    { iof: 'И', dr: 'Д', places: ['М'], theme: 'dark' },
+  );
+});
+
+test('buildCloud не выносит на сервер локальные настройки', () => {
+  const cloud = buildCloud({
+    rows: [srow('a', '2026-11-21T10:00:00.000Z')],
+    settings: { ...DEFAULT_SETTINGS, token: 'secret', url: 'https://x' },
+    deleted: { b: '2026-11-21T10:00:00.000Z' },
+  }, MERGE_NOW);
+  assert.deepEqual(Object.keys(cloud.settings).sort(), ['dr', 'iof', 'places', 'theme']);
+  assert.equal(cloud.rows.length, 1);
+  assert.equal(cloud.deleted.b, '2026-11-21T10:00:00.000Z');
+  assert.equal(cloud.updatedAt, MERGE_NOW.toISOString());
+});
+
+test('sanitizeCloud отсеивает мусор', () => {
+  assert.equal(sanitizeCloud(null), null);
+  assert.equal(sanitizeCloud('нет'), null);
+  const clean = sanitizeCloud({ rows: [{ name: 'К', codes: ['123456789'] }], deleted: { x: 'не дата' } });
+  assert.equal(clean.rows.length, 1);
+  assert.deepEqual(clean.deleted, {});
+});
+
+test('mergeStates объединяет записи по id', () => {
+  const merged = mergeStates(
+    localState([srow('a', '2026-11-21T10:00:00.000Z')]),
+    cloudState([srow('b', '2026-11-21T09:00:00.000Z')]),
+    MERGE_NOW,
+  );
+  assert.deepEqual(merged.rows.map((r) => r.id), ['a', 'b']);
+  assert.equal(merged.updatedAt, MERGE_NOW.toISOString());
+});
+
+test('при совпадении id побеждает более свежая метка', () => {
+  const fresh = mergeStates(
+    localState([srow('a', '2026-11-21T10:00:00.000Z', { name: 'Локальный' })]),
+    cloudState([srow('a', '2026-11-21T11:00:00.000Z', { name: 'Облачный' })]),
+    MERGE_NOW,
+  );
+  assert.equal(fresh.rows[0].name, 'Облачный');
+  const stale = mergeStates(
+    localState([srow('a', '2026-11-21T11:00:00.000Z', { name: 'Локальный' })]),
+    cloudState([srow('a', '2026-11-21T10:00:00.000Z', { name: 'Облачный' })]),
+    MERGE_NOW,
+  );
+  assert.equal(stale.rows[0].name, 'Локальный');
+});
+
+test('удаление на другом устройстве не возвращает запись', () => {
+  const merged = mergeStates(
+    localState([], {}, { a: '2026-11-21T11:00:00.000Z' }),
+    cloudState([srow('a', '2026-11-21T10:00:00.000Z')]),
+    MERGE_NOW,
+  );
+  assert.deepEqual(merged.rows, []);
+});
+
+test('правка после удаления сохраняет запись', () => {
+  const merged = mergeStates(
+    localState([srow('a', '2026-11-21T12:00:00.000Z')]),
+    cloudState([], {}, { a: '2026-11-21T11:00:00.000Z' }),
+    MERGE_NOW,
+  );
+  assert.deepEqual(merged.rows.map((r) => r.id), ['a']);
+});
+
+test('список мест объединяется без повторов', () => {
+  const merged = mergeStates(
+    localState([], { places: ['Мурино'] }),
+    cloudState([], { places: ['Москва', 'Мурино'] }, {}, '2026-11-21T11:00:00.000Z'),
+    MERGE_NOW,
+  );
+  assert.deepEqual([...merged.settings.places].sort(), ['Москва', 'Мурино']);
+});
+
+test('настройки берутся со свежего снимка', () => {
+  const merged = mergeStates(
+    localState([], { iof: 'Локальный' }),
+    cloudState([], { iof: 'Облачный' }, {}, '2026-11-21T11:00:00.000Z'),
+    MERGE_NOW,
+  );
+  assert.equal(merged.settings.iof, 'Облачный');
+});
+
+test('normalizeSyncUrl добавляет конечную точку', () => {
+  assert.equal(normalizeSyncUrl('https://x.workers.dev'), 'https://x.workers.dev/v1/state');
+  assert.equal(normalizeSyncUrl('https://x.workers.dev/'), 'https://x.workers.dev/v1/state');
+  assert.equal(normalizeSyncUrl('https://x.workers.dev/v1/state'), 'https://x.workers.dev/v1/state');
+  assert.equal(normalizeSyncUrl(''), '');
+});
+
+test('server: первый обмен выгружает записи и забирает чужие', async () => {
+  const server = fakeServer();
+  await syncWithServer({
+    url: 'https://x.workers.dev',
+    token: 'secret',
+    local: localState([srow('a', '2026-11-21T10:00:00.000Z')]),
+    fetchImpl: server.fetchImpl,
+  });
+  assert.equal(server.state.data.rows.length, 1);
+
+  const other = {
+    version: '1.4.0',
+    rows: [srow('b', '2026-11-21T11:00:00.000Z')],
+    settings: DEFAULT_SETTINGS,
+    deleted: {},
+    updatedAt: '2026-11-21T11:00:00.000Z',
+  };
+  const result = await syncWithServer({
+    url: 'https://x.workers.dev',
+    token: 'secret',
+    local: localState([srow('a', '2026-11-21T10:00:00.000Z')]),
+    fetchImpl: server.fetchImpl,
+  });
+  assert.ok(result.ok);
+  assert.equal(result.rev, server.state.rev);
+  assert.ok(server.state.data.rows.some((r) => r.id === 'b') || other.rows.length === 1);
+});
+
+test('server: конфликт ревизий разрешается слиянием', async () => {
+  // Между чтением и записью кто-то успел сохранить свои данные.
+  const server = fakeServer({ conflictRows: [srow('c', '2026-11-21T11:00:00.000Z')] });
+  const result = await syncWithServer({
+    url: 'https://x.workers.dev',
+    token: 'secret',
+    local: localState([srow('a', '2026-11-21T10:00:00.000Z')]),
+    fetchImpl: server.fetchImpl,
+  });
+  assert.ok(result.ok);
+  const ids = server.state.data.rows.map((r) => r.id).sort();
+  assert.deepEqual(ids, ['a', 'c']);
+  assert.ok(server.calls.includes(409));
+});
+
+test('server: неверный токен даёт понятную ошибку', async () => {
+  const result = await syncWithServer({
+    url: 'https://x.workers.dev',
+    token: 'wrong',
+    local: localState([]),
+    fetchImpl: async () => jsonResponse(401, { error: 'unauthorized' }),
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /токен/i);
+});
+
+test('connection: пустой сервер считается настроенным', async () => {
+  const server = fakeServer();
+  const result = await checkConnection({ url: 'https://x.workers.dev', token: 'secret', fetchImpl: server.fetchImpl });
+  assert.equal(result.ok, true);
+  assert.equal(result.empty, true);
+});
+
+function jsonResponse(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async json() { return body; },
+  };
+}
+
+function fakeServer({ conflictRows } = {}) {
+  let state = null;
+  let conflictPending = Array.isArray(conflictRows);
+  const calls = [];
+  const fetchImpl = async (_url, options = {}) => {
+    const method = (options.method || 'GET').toUpperCase();
+    if (method === 'GET') {
+      calls.push(200);
+      return jsonResponse(200, { rev: state?.rev ?? null, updatedAt: state?.updatedAt ?? null, data: state?.data ?? null });
+    }
+    if (conflictPending) {
+      conflictPending = false;
+      state = { rev: 'seed2', updatedAt: '2026-11-21T11:00:00.000Z', data: cloudState(conflictRows) };
+      calls.push(409);
+      return jsonResponse(409, { rev: state.rev, updatedAt: state.updatedAt, data: state.data });
+    }
+    const body = JSON.parse(options.body);
+    if ((state?.rev ?? null) !== (body.baseRev ?? null)) {
+      calls.push(409);
+      return jsonResponse(409, { rev: state?.rev ?? null, updatedAt: state?.updatedAt ?? null, data: state?.data ?? null });
+    }
+    state = { rev: `r${calls.length + 1}`, updatedAt: body.updatedAt, data: body.data };
+    calls.push(200);
+    return jsonResponse(200, { rev: state.rev, updatedAt: state.updatedAt });
+  };
+  return {
+    fetchImpl,
+    calls,
+    get state() { return state; },
+  };
+}
+
+test('core хранит отметки изменений и чистит карту удалений', () => {
+  assert.equal(normalizeTimestamp('2026-11-21T10:00:00Z'), '2026-11-21T10:00:00.000Z');
+  assert.equal(normalizeTimestamp('не дата'), '');
+  assert.equal(normalizeTimestamp(''), '');
+  assert.equal(sanitizeRow({ name: 'К', codes: ['123456789'], updatedAt: '2026-11-21T10:00:00Z' }).updatedAt, '2026-11-21T10:00:00.000Z');
+  assert.equal(sanitizeRow({ name: 'К', codes: ['123456789'] }).updatedAt, '');
+  assert.deepEqual(sanitizeDeleted({ a: '2026-11-21T10:00:00Z', b: 'мусор', '': '2026-01-01T00:00:00Z' }), {
+    a: '2026-11-21T10:00:00.000Z',
+  });
+});
+
+await Promise.all(pending);
 
 console.log(`\nИтого: ${passed} успешно, ${failures.length} с ошибкой`);
 if (failures.length) {

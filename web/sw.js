@@ -1,10 +1,11 @@
 /* Офлайн-кэш приложения. Версию менять вместе с APP_VERSION. */
-const CACHE = 'code-table-v1.3.0';
+const CACHE = 'code-table-v1.4.0';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './core.js',
+  './sync.js',
   './data.js',
   './app.js',
   './manifest.webmanifest',

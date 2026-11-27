@@ -2,7 +2,9 @@
 // Модуль используется и в браузере, и в Node-тестах.
 
 export const STORAGE_KEY = 'codeTable.v1';
-export const APP_VERSION = '1.3.0';
+/** Настройки обмена с сервером — отдельно от данных, на каждом устройстве свои. */
+export const SYNC_KEY = 'codeTable.sync.v1';
+export const APP_VERSION = '1.4.0';
 
 export const FLAGS = [
   { key: 'funnel', label: 'Воронка', short: 'В', hint: 'Показать записи без отметки «Воронка»' },
@@ -26,6 +28,24 @@ export const DEFAULT_SETTINGS = {
   places: ['Ленинградская область Мурино'],
   theme: DEFAULT_THEME,
 };
+
+/**
+ * Настройки обмена. Хранятся на устройстве и не попадают в данные/экспорт:
+ * адрес сервера, токен, флаг автообмена, время и текст последнего обмена,
+ * ревизия облака и признак невыгруженных изменений.
+ */
+export const DEFAULT_SYNC = {
+  url: '',
+  token: '',
+  auto: false,
+  lastAt: '',
+  lastError: '',
+  rev: '',
+  dirty: false,
+};
+
+/** Ключи настроек, которые участвуют в обмене (всё остальное — локальное). */
+export const SYNCED_SETTING_KEYS = ['iof', 'dr', 'places', 'theme'];
 
 /** Оставляет только цифры кода. */
 export function digitsOf(value) {
@@ -351,6 +371,45 @@ export function makeId() {
   return `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** Текущий момент в ISO (используется для меток изменений). */
+export function nowISO(now = new Date()) {
+  return now.toISOString();
+}
+
+/** Приводит отметку времени к ISO. Неверное значение превращается в пустую строку. */
+export function normalizeTimestamp(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return '';
+  const time = Date.parse(text);
+  return Number.isFinite(time) ? new Date(time).toISOString() : '';
+}
+
+/** Проверяет и нормализует настройки обмена. */
+export function sanitizeSync(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  return {
+    url: String(source.url ?? '').trim().replace(/\/+$/, ''),
+    token: String(source.token ?? '').trim(),
+    auto: Boolean(source.auto ?? false),
+    lastAt: normalizeTimestamp(source.lastAt),
+    lastError: String(source.lastError ?? '').trim(),
+    rev: typeof source.rev === 'string' ? source.rev : '',
+    dirty: Boolean(source.dirty ?? false),
+  };
+}
+
+/** Нормализует карту удалённых записей: { id: ISO-время удаления }. */
+export function sanitizeDeleted(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const out = {};
+  for (const [id, at] of Object.entries(source)) {
+    if (typeof id !== 'string' || !id) continue;
+    const stamp = normalizeTimestamp(at);
+    if (stamp) out[id] = stamp;
+  }
+  return out;
+}
+
 /** Проверяет и нормализует одну запись. Возвращает null, если запись пустая. */
 export function sanitizeRow(row) {
   if (!row || typeof row !== 'object') return null;
@@ -372,6 +431,7 @@ export function sanitizeRow(row) {
     guide: Boolean(row.guide ?? row.guideFlag ?? false),
     monad: Boolean(row.monad ?? row.monadFlag ?? false),
     date: toISODate(row.date),
+    updatedAt: normalizeTimestamp(row.updatedAt),
   };
 }
 
@@ -395,6 +455,8 @@ export function createDefaultState(sampleRows) {
     version: APP_VERSION,
     rows: (sampleRows || []).map(sanitizeRow).filter(Boolean),
     settings: sanitizeSettings(DEFAULT_SETTINGS),
+    deleted: {},
+    updatedAt: nowISO(),
   };
 }
 

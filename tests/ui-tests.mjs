@@ -418,6 +418,111 @@ try {
   check('шрифт таблицы крупнее на планшете', tablet.nameFont >= 15, `${tablet.nameFont}px`);
   await screenshot(page, '11-tablet-landscape.png');
 
+  console.log('\nСинхронизация');
+  await page.setViewportSize({ width: 390, height: 844 });
+  const corsHeaders = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, PUT, OPTIONS',
+    'access-control-allow-headers': 'authorization, content-type',
+  };
+  const cloudRow = {
+    id: 'cloud-row-1',
+    name: 'Код из облака',
+    codes: ['321 654 987'],
+    funnel: false,
+    guide: false,
+    monad: false,
+    date: '2026-11-20',
+    updatedAt: '2026-11-21T09:00:00.000Z',
+  };
+  const cloudState = {
+    rev: 'rev-1',
+    updatedAt: '2026-11-21T10:00:00.000Z',
+    data: {
+      app: 'Таблица кодов',
+      version: '1.4.0',
+      updatedAt: '2026-11-21T10:00:00.000Z',
+      settings: { iof: 'Владимир Владимирович Кравченко', dr: '04111978', places: ['Ленинградская область Мурино'], theme: 'dark' },
+      rows: [cloudRow],
+      deleted: {},
+    },
+  };
+  const syncCalls = [];
+  await page.route('**/v1/state', async (route) => {
+    const request = route.request();
+    const method = request.method();
+    syncCalls.push(method);
+    if (method === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers: corsHeaders });
+      return;
+    }
+    if ((request.headers().authorization || '') !== 'Bearer secret') {
+      await route.fulfill({ status: 401, headers: { ...corsHeaders, 'content-type': 'application/json' }, body: JSON.stringify({ error: 'unauthorized' }) });
+      return;
+    }
+    if (method === 'GET') {
+      await route.fulfill({ status: 200, headers: { ...corsHeaders, 'content-type': 'application/json' }, body: JSON.stringify(cloudState) });
+      return;
+    }
+    const body = request.postDataJSON();
+    cloudState.rev = `rev-${cloudState.rev}`;
+    cloudState.updatedAt = body.updatedAt;
+    cloudState.data = body.data;
+    await route.fulfill({
+      status: 200,
+      headers: { ...corsHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ rev: cloudState.rev, updatedAt: cloudState.updatedAt }),
+    });
+  });
+
+  await page.locator('#settingsBtn').click();
+  check('в настройках есть карточка синхронизации', await page.locator('#syncUrl').isVisible());
+  check('токен скрыт как пароль', (await page.locator('#syncToken').getAttribute('type')) === 'password');
+  check('подсказка до настройки', (await page.locator('#syncStatus').innerText()).includes('Укажите адрес'));
+  await screenshot(page, '12-sync-settings.png');
+
+  await page.locator('#syncUrl').fill('https://sync.test');
+  await page.locator('#syncToken').fill('secret');
+  await page.locator('#syncNowBtn').click();
+  await page.waitForFunction(() => document.querySelector('#syncStatus').textContent.includes('Последний обмен'));
+  check('обмен прошёл и время записано', (await page.locator('#syncStatus').innerText()).includes('Последний обмен'));
+  check('обмен обратился к серверу', syncCalls.includes('GET') && syncCalls.includes('PUT'));
+
+  await page.locator('#settingsBack').click();
+  await page.waitForFunction(() => document.querySelectorAll('#tableBody tr').length === 39);
+  check('запись из облака появилась в таблице', (await page.locator('#tableBody tr').count()) === 39);
+  check('данные с сервера добавлены', (await page.locator('#tableBody tr', { hasText: 'Код из облака' }).count()) === 1);
+
+  const syncStored = await page.evaluate(() => JSON.parse(localStorage.getItem('codeTable.sync.v1')));
+  check('настройки обмена хранятся отдельно', syncStored.url === 'https://sync.test' && syncStored.token === 'secret');
+  const dataStored = await page.evaluate(() => JSON.parse(localStorage.getItem('codeTable.v1')));
+  check('токен не попал в данные', !JSON.stringify(dataStored).includes('secret'));
+  check('у записей есть метки изменений', dataStored.rows.every((row) => typeof row.updatedAt === 'string'));
+  check('карта удалений хранится в данных', typeof dataStored.deleted === 'object');
+
+  await page.locator('#settingsBtn').click();
+  await page.locator('#syncAuto').check();
+  check('автообмен включается и сохраняется', await page.evaluate(() => JSON.parse(localStorage.getItem('codeTable.sync.v1')).auto === true));
+
+  await page.locator('#syncCheckBtn').click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('Подключение есть'));
+  check('проверка подключения сообщает об успехе', (await page.locator('#toast').innerText()).includes('Подключение есть'));
+
+  await page.locator('#syncToken').fill('wrong');
+  await page.locator('#syncCheckBtn').click();
+  await page.waitForFunction(() => document.querySelector('#syncStatus').textContent.includes('Неверный токен'));
+  check('неверный токен показан как ошибка', (await page.locator('#syncStatus').innerText()).includes('Неверный токен'));
+
+  await page.locator('#syncToken').fill('secret');
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForSelector('#tableBody tr');
+  check('данные из облака не пропали после перезагрузки', (await page.locator('#tableBody tr', { hasText: 'Код из облака' }).count()) === 1);
+  await page.locator('#settingsBtn').click();
+  check('адрес и токен сохраняются после перезагрузки', (await page.locator('#syncUrl').inputValue()) === 'https://sync.test'
+    && (await page.locator('#syncToken').inputValue()) === 'secret');
+  check('переключатель автообмена восстановлен', await page.locator('#syncAuto').isChecked());
+  await page.locator('#settingsBack').click();
+
   console.log('\nЗаставка');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${base}/?splash=1`, { waitUntil: 'domcontentloaded' });

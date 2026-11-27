@@ -1210,6 +1210,29 @@ svg {
   color: var(--muted-2);
 }
 
+.hint.is-error {
+  color: var(--danger-text-2);
+}
+
+/* ---------- Синхронизация ---------- */
+
+.sync-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 2px;
+  font-size: 14px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.sync-toggle input {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  accent-color: var(--gold);
+}
+
 /* ---------- Выбор темы ---------- */
 
 .theme-grid {

@@ -2,6 +2,7 @@ import {
   APP_VERSION,
   DEFAULT_SETTINGS,
   FLAGS,
+  SYNC_KEY,
   buildText,
   digitsOf,
   exportJSON,
@@ -10,17 +11,21 @@ import {
   formatDateRu,
   formatPlace,
   makeId,
+  nowISO,
   parseCodesText,
   parseImport,
   placeSuggestions,
+  sanitizeDeleted,
   sanitizeRow,
   sanitizeSettings,
+  sanitizeSync,
   summarize,
   todayISO,
   uniqueDates,
   wordCount,
   THEMES,
 } from './core.js';
+import { checkConnection, syncConfigured, syncWithServer } from './sync.js';
 import { SAMPLE_ROWS } from './data.js';
 
 const STORAGE_KEY = 'codeTable.v1';
@@ -32,6 +37,7 @@ const bridge = window.CodeTableBridge || null;
 
 const state = {
   data: loadState(),
+  sync: loadSync(),
   filters: { query: '', flags: [], date: '' },
   editingId: null,
   filterDefaults: false,
@@ -44,6 +50,9 @@ let lastGeneratedText = '';
 let confirmAction = null;
 let toastTimer = 0;
 let saveTimer = 0;
+let syncTimer = 0;
+let syncInFlight = false;
+let changeSeq = 0;
 let modalReturnFocus = null;
 
 const el = {
@@ -112,6 +121,12 @@ const el = {
   newPlaceInput: $('#newPlaceInput'),
   addPlaceBtn: $('#addPlaceBtn'),
   themeGrid: $('#themeGrid'),
+  syncUrl: $('#syncUrl'),
+  syncToken: $('#syncToken'),
+  syncAuto: $('#syncAuto'),
+  syncStatus: $('#syncStatus'),
+  syncCheckBtn: $('#syncCheckBtn'),
+  syncNowBtn: $('#syncNowBtn'),
   resetBtn: $('#resetBtn'),
   dataStats: $('#dataStats'),
   appVersion: $('#appVersion'),
@@ -124,6 +139,8 @@ function defaultState() {
     version: APP_VERSION,
     rows: SAMPLE_ROWS.map((row) => sanitizeRow({ ...row, id: makeId(), codes: [...row.codes] })),
     settings: sanitizeSettings(DEFAULT_SETTINGS),
+    deleted: {},
+    updatedAt: nowISO(),
   };
 }
 
@@ -137,6 +154,8 @@ function loadState() {
           version: APP_VERSION,
           rows: parsed.rows.map(sanitizeRow).filter(Boolean),
           settings: sanitizeSettings(parsed.settings),
+          deleted: sanitizeDeleted(parsed.deleted),
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
         };
       }
     }
@@ -146,7 +165,35 @@ function loadState() {
   return defaultState();
 }
 
-function persist() {
+function loadSync() {
+  try {
+    return sanitizeSync(JSON.parse(localStorage.getItem(SYNC_KEY) || '{}'));
+  } catch (_) {
+    return sanitizeSync(null);
+  }
+}
+
+function saveSync() {
+  try {
+    localStorage.setItem(SYNC_KEY, JSON.stringify(state.sync));
+  } catch (_) {
+    // настройки обмена не критичны для работы приложения
+  }
+}
+
+/**
+ * Сохраняет данные. Обычный вызов помечает изменения как невыгруженные
+ * и планирует обмен. `{ quiet: true }` применяется при загрузке данных
+ * с сервера и при первом запуске, чтобы не запускать обмен повторно.
+ */
+function persist(options = {}) {
+  if (!options.quiet) {
+    state.data.updatedAt = nowISO();
+    state.sync.dirty = true;
+    changeSeq += 1;
+    saveSync();
+    scheduleSync();
+  }
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.data));
   } catch (_) {
@@ -157,6 +204,145 @@ function persist() {
 function persistSoon() {
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(persist, 180);
+}
+
+/* ============================ Синхронизация ============================ */
+
+function syncReady() {
+  return syncConfigured(state.sync);
+}
+
+function formatDateTimeRu(iso) {
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) return '';
+  const date = new Date(time);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function syncStatusText() {
+  if (!syncReady()) return 'Укажите адрес сервера и токен доступа.';
+  if (state.sync.lastError) return `Ошибка обмена: ${state.sync.lastError}`;
+  if (state.sync.dirty) return 'Есть невыгруженные изменения.';
+  if (state.sync.lastAt) return `Последний обмен: ${formatDateTimeRu(state.sync.lastAt)}.`;
+  return 'Готово к обмену.';
+}
+
+function renderSyncStatus() {
+  if (!el.syncStatus) return;
+  el.syncStatus.textContent = syncStatusText();
+  el.syncStatus.classList.toggle('is-error', Boolean(state.sync.lastError));
+}
+
+function renderSyncCard() {
+  if (!el.syncUrl) return;
+  if (document.activeElement !== el.syncUrl) el.syncUrl.value = state.sync.url;
+  if (document.activeElement !== el.syncToken) el.syncToken.value = state.sync.token;
+  if (el.syncAuto) el.syncAuto.checked = state.sync.auto;
+  renderSyncStatus();
+}
+
+/** Планирует тихий обмен через 10 секунд после правки. */
+function scheduleSync() {
+  window.clearTimeout(syncTimer);
+  if (!state.sync.auto || !syncReady() || syncInFlight) return;
+  syncTimer = window.setTimeout(() => { syncNow({ quiet: true }); }, 10000);
+}
+
+/** Применяет слитые данные (локальные + облачные) к состоянию приложения. */
+function applyCloud(merged, rev) {
+  state.data = {
+    version: merged.version || APP_VERSION,
+    rows: merged.rows,
+    settings: merged.settings,
+    deleted: merged.deleted || {},
+    updatedAt: merged.updatedAt,
+  };
+  persist({ quiet: true });
+  applyTheme(state.data.settings.theme);
+  renderDateFilter();
+  applyFilters();
+  renderDataStats();
+  if (!el.settingsScreen.hidden) renderSettings();
+  if (rev) state.sync.rev = rev;
+}
+
+/** Полный обмен: чтение, слияние, запись. */
+async function syncNow(options = {}) {
+  const { quiet = false, keepalive = false } = options;
+  if (syncInFlight) return;
+  const config = sanitizeSync({
+    ...state.sync,
+    url: el.syncUrl && document.activeElement === el.syncUrl ? el.syncUrl.value : state.sync.url,
+    token: el.syncToken && document.activeElement === el.syncToken ? el.syncToken.value : state.sync.token,
+  });
+  if (!syncConfigured(config)) {
+    if (!quiet) toast('Заполните адрес сервера и токен');
+    return;
+  }
+  state.sync.url = config.url;
+  state.sync.token = config.token;
+  saveSync();
+
+  syncInFlight = true;
+  const seqAtStart = changeSeq;
+  if (!quiet) renderSyncStatus();
+  try {
+    const result = await syncWithServer({ url: config.url, token: config.token, local: state.data, keepalive });
+    if (!result.ok) {
+      state.sync.lastError = result.error;
+      saveSync();
+      renderSyncStatus();
+      if (!quiet) toast(result.error);
+      return;
+    }
+    applyCloud(result.data, result.rev);
+    state.sync.lastAt = nowISO();
+    state.sync.lastError = '';
+    state.sync.rev = result.rev || '';
+    if (changeSeq === seqAtStart) state.sync.dirty = false;
+    saveSync();
+    renderSyncStatus();
+    if (!quiet) toast('Обмен завершён');
+  } finally {
+    syncInFlight = false;
+    if (state.sync.dirty && state.sync.auto && syncReady()) scheduleSync();
+  }
+}
+
+async function checkSyncConnection() {
+  const config = sanitizeSync({
+    ...state.sync,
+    url: el.syncUrl ? el.syncUrl.value : state.sync.url,
+    token: el.syncToken ? el.syncToken.value : state.sync.token,
+  });
+  if (!syncConfigured(config)) {
+    toast('Заполните адрес сервера и токен');
+    return;
+  }
+  if (el.syncCheckBtn) el.syncCheckBtn.disabled = true;
+  if (el.syncStatus) {
+    el.syncStatus.textContent = 'Проверяем подключение…';
+    el.syncStatus.classList.remove('is-error');
+  }
+  try {
+    const result = await checkConnection({ url: config.url, token: config.token });
+    if (!result.ok) {
+      state.sync.lastError = result.error;
+      saveSync();
+      renderSyncStatus();
+      toast(result.error);
+      return;
+    }
+    state.sync.url = config.url;
+    state.sync.token = config.token;
+    state.sync.lastError = '';
+    saveSync();
+    renderSyncStatus();
+    toast(result.empty ? 'Подключение есть, данных пока нет' : 'Подключение есть, данные найдены');
+  } finally {
+    if (el.syncCheckBtn) el.syncCheckBtn.disabled = false;
+  }
 }
 
 function hasActiveFilters() {
@@ -332,6 +518,7 @@ function toggleFlag(id, flag) {
   const row = findRow(id);
   if (!row) return;
   row[flag] = !row[flag];
+  row.updatedAt = nowISO();
   persist();
   applyFilters();
 }
@@ -345,6 +532,7 @@ function deleteRow(id) {
     okText: 'Удалить',
     onOk: () => {
       state.data.rows = state.data.rows.filter((item) => item.id !== id);
+      state.data.deleted[id] = nowISO();
       persist();
       renderDateFilter();
       applyFilters();
@@ -465,10 +653,10 @@ function submitRow(event) {
 
   if (state.editingId) {
     const row = findRow(state.editingId);
-    if (row) Object.assign(row, { name, codes, date, ...flags });
+    if (row) Object.assign(row, { name, codes, date, ...flags, updatedAt: nowISO() });
     toast('Запись обновлена');
   } else {
-    state.data.rows.push({ id: makeId(), name, codes, date, ...flags });
+    state.data.rows.push({ id: makeId(), name, codes, date, ...flags, updatedAt: nowISO() });
     toast('Запись добавлена');
   }
   persist();
@@ -700,6 +888,7 @@ function renderSettings() {
   el.appVersion.textContent = APP_VERSION;
   renderPlaces();
   renderDataStats();
+  renderSyncCard();
 }
 
 /** Применяет тему: атрибут на <html>, системная схема и цвет строки браузера. */
@@ -817,7 +1006,8 @@ function handleImportText(text) {
     danger: false,
     iconName: 'upload',
     onOk: () => {
-      state.data.rows = parsed.rows;
+      state.data.rows = parsed.rows.map((row) => ({ ...row, updatedAt: row.updatedAt || nowISO() }));
+      state.data.deleted = {};
       if (parsed.settings) state.data.settings = parsed.settings;
       persist();
       renderDateFilter();
@@ -912,6 +1102,7 @@ function submitTextImport(event) {
     setError(el.textImportError, 'Все найденные записи уже есть в таблице.');
     return;
   }
+  fresh.forEach((row) => { row.updatedAt = nowISO(); });
   state.data.rows.push(...fresh);
   persist();
   closeModal('textImportModal');
@@ -929,7 +1120,8 @@ function resetToSample() {
     text: 'Все текущие записи будут заменены 38 записями из образца. Значения по умолчанию и список мест сохранятся.',
     okText: 'Сбросить',
     onOk: () => {
-      state.data.rows = SAMPLE_ROWS.map((row) => sanitizeRow({ ...row, id: makeId(), codes: [...row.codes] }));
+      state.data.rows = SAMPLE_ROWS.map((row) => sanitizeRow({ ...row, id: makeId(), codes: [...row.codes], updatedAt: nowISO() }));
+      state.data.deleted = {};
       state.filters = { query: '', flags: [], date: '' };
       persist();
       renderFlagFilters();
@@ -1201,6 +1393,40 @@ function bindEvents() {
     });
   }
 
+  if (el.syncUrl) {
+    el.syncUrl.addEventListener('change', () => {
+      state.sync.url = sanitizeSync({ url: el.syncUrl.value }).url;
+      el.syncUrl.value = state.sync.url;
+      state.sync.lastError = '';
+      saveSync();
+      renderSyncStatus();
+    });
+  }
+  if (el.syncToken) {
+    el.syncToken.addEventListener('change', () => {
+      state.sync.token = el.syncToken.value.trim();
+      state.sync.lastError = '';
+      saveSync();
+      renderSyncStatus();
+    });
+  }
+  if (el.syncAuto) {
+    el.syncAuto.addEventListener('change', () => {
+      state.sync.auto = el.syncAuto.checked;
+      saveSync();
+      renderSyncStatus();
+      if (state.sync.auto && syncReady()) syncNow({ quiet: true });
+    });
+  }
+  if (el.syncNowBtn) el.syncNowBtn.addEventListener('click', () => syncNow());
+  if (el.syncCheckBtn) el.syncCheckBtn.addEventListener('click', checkSyncConnection);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && state.sync.dirty && state.sync.auto && syncReady()) {
+      syncNow({ quiet: true, keepalive: true });
+    }
+  });
+
   window.addEventListener('storage', (event) => {
     if (event.key !== STORAGE_KEY) return;
     state.data = loadState();
@@ -1279,13 +1505,16 @@ function init() {
   applyTheme(state.data.settings.theme);
   initSplash();
   el.appVersion.textContent = APP_VERSION;
-  persist();
+  persist({ quiet: true });
   renderFlagFilters();
   renderDateFilter();
   applyFilters();
   renderDataStats();
   bindEvents();
   registerServiceWorker();
+  if (state.sync.auto && syncReady()) {
+    window.setTimeout(() => { syncNow({ quiet: true }); }, 1500);
+  }
   if (bridge && typeof bridge.ready === 'function') {
     try { bridge.ready(); } catch (_) { /* noop */ }
   }
